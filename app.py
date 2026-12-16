@@ -336,6 +336,92 @@ def get_current_ip(proxy_server: str = "") -> str:
 
 
 # ==============================================================================
+# 【浏览器会话与本地残留清理工具（防止多账号切换串号）】
+# ==============================================================================
+def clear_browser_storage(sb):
+    """清理当前浏览器上下文的 Cookie、localStorage、sessionStorage 与 Cache Storage"""
+    try:
+        sb.delete_all_cookies()
+    except Exception:
+        pass
+    js(
+        sb,
+        """
+        try { if (window.localStorage) window.localStorage.clear(); } catch (e) {}
+        try { if (window.sessionStorage) window.sessionStorage.clear(); } catch (e) {}
+        try {
+            if (window.caches && caches.keys) {
+                caches.keys().then(function(names) {
+                    for (var i = 0; i < names.length; i++) caches.delete(names[i]);
+                });
+            }
+        } catch (e) {}
+        return true;
+        """,
+        False,
+    )
+
+
+def check_storage_residual(sb) -> tuple:
+    """检查当前页面域下的 Cookie 与 WebStorage 残留数量，返回 (cookie_count, local_count, session_count)"""
+    try:
+        cookies = sb.get_cookies() or []
+        cookie_cnt = len(cookies)
+    except Exception:
+        cookie_cnt = 0
+
+    counts = js(
+        sb,
+        """
+        var l = 0, s = 0;
+        try { l = window.localStorage ? window.localStorage.length : 0; } catch (e) {}
+        try { s = window.sessionStorage ? window.sessionStorage.length : 0; } catch (e) {}
+        return l + '|' + s;
+        """,
+        "0|0",
+    )
+    try:
+        l_str, s_str = str(counts).split("|", 1)
+        local_cnt, session_cnt = int(l_str), int(s_str)
+    except Exception:
+        local_cnt, session_cnt = 0, 0
+
+    return cookie_cnt, local_cnt, session_cnt
+
+
+def prepare_clean_login_page(sb, tag: str, masked: str):
+    """按顺序执行：访问空白页 -> 首次清理 -> 加载登录页 -> 二次清理 -> 校验无残留并打印日志 -> 最终打开登录页"""
+    # 1. 先访问空白页，在打开登录页前清理
+    print(f"🧹 {tag} ({masked}) 访问空白页，打开登录页前清理数据...")
+    sb.open("about:blank")
+    sb.sleep(0.5)
+    clear_browser_storage(sb)
+
+    # 2. 首次加载目标域名以挂载同源上下文，防止仍有残留并再次清理
+    print(f"🧹 {tag} ({masked}) 首次加载登录页检查历史存储，执行再次清理...")
+    sb.open(f"{BASE_URL}/login")
+    sb.wait_for_ready_state_complete()
+    sb.sleep(1)
+    clear_browser_storage(sb)
+
+    # 3. 再次确认清理完成、无残留，并打印校验日志
+    c_cnt, l_cnt, s_cnt = check_storage_residual(sb)
+    if c_cnt > 0 or l_cnt > 0 or s_cnt > 0:
+        print(f"⚠️ {tag} ({masked}) 检测到仍有残留 (cookies={c_cnt}, local={l_cnt}, session={s_cnt})，执行补充清理...")
+        clear_browser_storage(sb)
+        c_cnt, l_cnt, s_cnt = check_storage_residual(sb)
+
+    if c_cnt == 0 and l_cnt == 0 and s_cnt == 0:
+        print(f"✅ {tag} ({masked}) 清理完成确认：无 Cookie/Storage 残留 (cookies=0, local=0, session=0)")
+    else:
+        print(f"⚠️ {tag} ({masked}) 清理完成，当前剩余状态 (cookies={c_cnt}, local={l_cnt}, session={s_cnt})")
+
+    # 4. 最后再正式打开登录页
+    print(f"🌐 {tag} ({masked}) 访问 {BASE_URL}/login")
+    sb.open(f"{BASE_URL}/login")
+
+
+# ==============================================================================
 # 【时间、日期与冷却状态解析工具】
 # ==============================================================================
 
@@ -478,8 +564,12 @@ def detect_renew_button_or_cooldown(sb):
                 if cd:
                     return None, cd, button_text
 
-                # 2. 检查是否为可点击的续期按钮（排除已禁用或无关按钮）
-                if ("Renew" in button_text or "免费续期" in button_text) and el.is_enabled():
+                # 2. 检查是否为可点击的续期按钮（排除已禁用或取消/账单等无关按钮）
+                if (
+                    ("Renew" in button_text or "免费续期" in button_text)
+                    and not any(k in button_text for k in ("Invoice", "Cancel", "账单", "取消"))
+                    and el.is_enabled()
+                ):
                     # 通过 JS 注入唯一属性标记，确保后续 sb.click 100% 命中该元素
                     sb.execute_script("arguments[0].setAttribute('data-target-renew', '1');", el)
                     return 'button[data-target-renew="1"]', None, button_text
@@ -520,8 +610,8 @@ def process_single_account(
         if email and password:
             print(f"🚀 {tag} ({masked}) 启动浏览器...")
             try:
-                print(f"🌐 {tag} ({masked}) 访问 {BASE_URL}/login")
-                sb.open(f"{BASE_URL}/login")
+                # 先访问空白页 -> 清理 -> 首次加载登录页 -> 再次清理 -> 确认无残留并打印日志 -> 最终打开登录页
+                prepare_clean_login_page(sb, tag, masked)
                 sb.wait_for_ready_state_complete()
                 sb.sleep(3)
                 sb.click('button[type="submit"]')  # 点击 Continue with email 按钮
@@ -812,9 +902,9 @@ def main():
                 )
             )
 
-        # 多账号切换时加入随机等待（10~20 秒），降低高频登录触发风控的概率
+        # 多账号切换时加入随机等待（60~120 秒），降低高频登录触发风控的概率
         if idx < total:
-            wait_sec = random.uniform(10, 20)
+            wait_sec = random.uniform(60, 120)
             print(f"⏳ [{idx}/{total}] ({masked}) 处理完成，等待 {wait_sec:.1f} 秒后切换下一个账户...")
             time.sleep(wait_sec)
 
