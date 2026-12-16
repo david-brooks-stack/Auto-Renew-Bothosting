@@ -2,18 +2,23 @@ name: Auto Renew Bot-hosting
 
 on:
   schedule:
-    - cron: '00 22 */2 * *' # 每天UTC 1点 (北京时间9点, 一般都会推迟),自行根据服务到期时间调整
+    # 每天执行一次（UTC 01:00 = 北京时间 09:00），适配多账号不同步到期的场景
+    # 未到续期时间的账号脚本会自动跳过并发送冷却通知，不会重复续期
+    - cron: '0 1 * * *'
   workflow_dispatch:
 
 jobs:
   Renew-bot:
     runs-on: ubuntu-24.04
+    # 设置整体最大超时时间（分钟），防止多账号异常卡死消耗过多 Actions 时长
+    timeout-minutes: 20
     permissions:
       actions: write
       contents: read
 
     steps:
-      - uses: actions/checkout@v6
+      - name: 📥 检出仓库代码
+        uses: actions/checkout@v6
 
       - name: ⚙ 设置 Python
         uses: actions/setup-python@v6
@@ -36,11 +41,16 @@ jobs:
 
       - name: 🚀 运行续期脚本
         env:
+          # 多账号在 GitHub Secrets 中用英文逗号 , 或换行分隔，EMAIL 与 PASSWORD 顺序需一一对应
           EMAIL: ${{ secrets.EMAIL }}
           PASSWORD: ${{ secrets.PASSWORD }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          # 启用本机 sing-box 代理（无需在 Secrets 中额外配置 PROXY_SERVER）
+          IS_PROXY: "true"
+          PROXY_SERVER: "socks5://127.0.0.1:1080"
         run: |
+          # 请确保仓库根目录下的主脚本文件名为 app.py（即改造后的 testV2.py）
           xvfb-run --auto-servernum python3 app.py
 
       - name: 🧽 清理进程和临时文件
