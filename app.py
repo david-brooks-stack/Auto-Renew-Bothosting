@@ -287,58 +287,99 @@ def get_current_ip(proxy_server: str = "") -> str:
     response.raise_for_status()
     return response.text.strip()
 
-# 时间格式化
+# ==============================================================================
+# 【修改区域 1：时间与日期提取函数】
+# ==============================================================================
+
+# 英文月份映射表，用于将 "19 Dec 2026" 转为标准数字月份
+MONTH_MAP = {
+    "jan": 1, "january": 1, "feb": 2, "february": 2, "mar": 3, "march": 3,
+    "apr": 4, "april": 4, "may": 5, "jun": 6, "june": 6,
+    "jul": 7, "july": 7, "aug": 8, "august": 8, "sep": 9, "september": 9,
+    "oct": 10, "october": 10, "nov": 11, "november": 11, "dec": 12, "december": 12
+}
+
+# 时间格式化（兼容 HH:MM:SS 和 MM:SS）
 def format_countdown(countdown_str: str) -> str:
     try:
-        h, m, _ = countdown_str.split(':')
-        h = int(h)
-        m = int(m)
-        if h > 0:
-            return f"{h}h{m}min"
-        else:
+        parts = [int(x) for x in countdown_str.strip().split(':')]
+        if len(parts) == 3:
+            h, m, _ = parts
+            return f"{h}h{m}min" if h > 0 else f"{m}min"
+        elif len(parts) == 2:
+            m, _ = parts
             return f"{m}min"
-    except:
-        return countdown_str
+    except Exception:
+        pass
+    return countdown_str
 
-# 归一化日期为 YYYY/MM/DD
+# 归一化日期为 YYYY/MM/DD（兼容英文月名 "19 Dec 2026"、中文年月日、横杠及斜杠格式）
 def normalize_date(date_str: str) -> str:
-    parts = date_str.split('/')
+    clean_str = date_str.strip()
+
+    # 1. 匹配英文日-月-年格式，例如: "19 Dec 2026"
+    m_en = re.search(r"(\d{1,2})\s+([A-Za-z]{3,9})\s+(\d{4})", clean_str)
+    if m_en:
+        day = int(m_en.group(1))
+        month = MONTH_MAP.get(m_en.group(2).lower())
+        year = m_en.group(3)
+        if month:
+            return f"{year}/{month:02d}/{day:02d}"
+
+    # 2. 匹配中文年月日格式，例如: "2026年12月20日"
+    m_cn = re.search(r"(\d{4})年(\d{1,2})月(\d{1,2})日", clean_str)
+    if m_cn:
+        return f"{m_cn.group(1)}/{int(m_cn.group(2)):02d}/{int(m_cn.group(3)):02d}"
+
+    # 3. 匹配斜杠或横杠分隔的数字日期
+    parts = clean_str.replace('-', '/').split('/')
     if len(parts) == 3:
-        if len(parts[2]) == 4:   # MM/DD/YYYY
+        if len(parts[2]) == 4:   # MM/DD/YYYY -> YYYY/MM/DD
             return f"{parts[2]}/{int(parts[0]):02d}/{int(parts[1]):02d}"
-        if len(parts[0]) == 4:   # YYYY/MM/DD
+        if len(parts[0]) == 4:   # YYYY/MM/DD -> 补零对齐
             return f"{parts[0]}/{int(parts[1]):02d}/{int(parts[2]):02d}"
-    return date_str
 
-DATE_RE = r"(\d{4}/\d{1,2}/\d{1,2}|\d{1,2}/\d{1,2}/\d{4})"
+    return clean_str
 
-# 获取过期日期
-DATE_RE = r"(\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4}|\d{1,2}/\d{1,2}/\d{4}|\d{4}-\d{2}-\d{2})"
+# 统一日期正则（覆盖英文月名、中文年月日、ISO横杠和斜杠）
+DATE_RE = r"(\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4}|\d{4}年\d{1,2}月\d{1,2}日|\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}/\d{1,2}/\d{4})"
+
+# 获取过期日期（优先从页面内嵌 JSON 提取，其次匹配中英文到期提示文本）
 def extract_expiry_date(page_source: str) -> str:
+    # 1. 优先匹配 SvelteKit 注入的精确到期字段，如 freeRenewalDueAt:"2026-12-20T01:27:10.950Z"
+    m_iso = re.search(r'freeRenewalDueAt\s*:\s*["\'](\d{4}-\d{2}-\d{2})T', page_source)
+    if m_iso:
+        return normalize_date(m_iso.group(1))
+
+    # 2. 匹配带明确前缀的中英文文本，避免宽泛正则误抓页面无关日期
     patterns = [
-        r"[Ee]xpires\s*[:\-]?\s*" + DATE_RE,   # 优先匹配包含 "Expires" 的
-        DATE_RE,                                # 兜底匹配
+        r"(?:Expires|Next billing date|Renews on)\s*[:\-]?\s*" + DATE_RE,
+        r"(?:到期时间|到期日期|下次账单日期|到期于)\s*[：:]?\s*" + DATE_RE,
     ]
-    
     for pattern in patterns:
-        match = re.search(pattern, page_source)
+        match = re.search(pattern, page_source, re.I)
         if match:
-            # match.group(1) 现在能准确拿到完整的日期字符串
             return normalize_date(match.group(1))
-            
+
     return None
 
-# 优先从 DOM 的 st-meta 元素提取到期日期 (不依赖页面语言)
+# 优先从 DOM 元素精准提取到期日期（兼容中英文渲染后的节点）
 def get_expiry_from_dom(sb) -> str:
-    for selector in ['span.st-meta', '.st-meta', '[class*="st-meta"]']:
+    for selector in ['span.st-meta', '.st-meta', '[class*="st-meta"]', '.st-tx', '.meta p']:
         try:
-            if sb.is_element_present(selector):
-                match = re.search(DATE_RE, sb.get_text(selector))
+            elements = sb.find_elements(selector)
+            for el in elements:
+                text = el.text.strip()
+                if not text:
+                    continue
+                match = re.search(DATE_RE, text, re.I)
                 if match:
                     return normalize_date(match.group(1))
         except Exception:
             pass
     return None
+
+# ==============================================================================
 
 # 主流程
 def main():
@@ -419,6 +460,10 @@ def main():
             send_telegram_message(format_notification("❌ 登录失败", error="Password 登录失败"))
             return
 
+        # ======================================================================
+        # 【修改区域 2：获取到期日期与续期按钮/倒计时逻辑】
+        # ======================================================================
+
         # 提取当前到期日期
         sb.sleep(3)
         try:
@@ -431,31 +476,53 @@ def main():
         else:
             print("⚠️ 未能提取当前到期日期")
 
-        # 寻找外部续期按钮
+        # 寻找外部续期按钮或冷却倒计时（全部使用标准 CSS 选择器，避免 :contains 异常）
         outer_renew_selector = None
         countdown_text = None
         possible_selectors = [
-            'type:button("Renew free plan")',
-            'button:contains("Renew free plan")',
-            '[class*="btn btn-primary btn-sm"]',
+            '.st-r button',
+            '.actions button',
+            'button.btn-primary',
+            'button.primary',
+            'button',
         ]
+
+        # 统一冷却倒计时正则：兼容英文 "Renewal cooldown HH:MM:SS" / "Renew in HH:MM:SS" 与中文 "HH:MM:SS 后可免费续期"
+        cooldown_re = re.compile(
+            r"(?:(?:Renew in|Renewal cooldown)\s*(\d{1,2}:\d{2}(?::\d{2})?)|(\d{1,2}:\d{2}(?::\d{2})?)\s*后可(?:免费)?续期)",
+            re.I
+        )
 
         for selector in possible_selectors:
             try:
-                if sb.is_element_visible(selector):
-                    button_text = sb.get_text(selector)
-                    # "Renew in HH:MM:SS" / "Renewal cooldown HH:MM:SS" 都表示冷却中, 时间为距可续期的剩余时长
-                    match = re.search(r"(?:Renew in|Renewal cooldown)\s+(\d{1,2}:\d{2}:\d{2})", button_text, re.I)
+                elements = sb.find_elements(selector)
+                for el in elements:
+                    if not el.is_displayed():
+                        continue
+                    button_text = el.text.strip()
+                    if not button_text:
+                        continue
+
+                    # 1. 冷却中判断（按钮带有 disabled 属性且显示倒计时）
+                    match = cooldown_re.search(button_text)
                     if match:
-                        countdown_text = match.group(1)
+                        countdown_text = match.group(1) or match.group(2)
                         print(f"⏳ 续期冷却中, 未到续期时间: '{button_text}'")
                         break
-                    elif "Renew" in button_text:
-                        outer_renew_selector = selector
+
+                    # 2. 可续期判断（按钮可点击且包含续期文案，通过属性标记锁定目标避免位置索引漂移）
+                    if ("Renew" in button_text or "免费续期" in button_text) and el.is_enabled():
+                        sb.execute_script("arguments[0].setAttribute('data-target-renew', '1');", el)
+                        outer_renew_selector = 'button[data-target-renew="1"]'
                         print(f"✅ 续期按钮可用: '{button_text}'")
                         break
-            except Exception as e:
+
+                if countdown_text or outer_renew_selector:
+                    break
+            except Exception:
                 pass
+
+        # ======================================================================
 
         # 点击外部续期按钮等待弹窗
         if outer_renew_selector:
